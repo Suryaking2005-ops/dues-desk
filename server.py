@@ -1,0 +1,390 @@
+"""Dues recovery app: FastAPI web app + MCP server. NO AI libraries or keys anywhere."""
+import html, json, os, secrets
+from datetime import date, datetime, timedelta
+from typing import Optional
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
+from itsdangerous import BadSignature, TimestampSigner
+
+import db
+
+# --- config -----------------------------------------------------------------
+MCP_SECRET = os.environ.get("MCP_SECRET", "change-me-long-random-string")  # part of the MCP URL
+ADMIN_USER = os.environ.get("ADMIN_USER", "demo")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "demo123")
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
+
+db.init()
+
+# --- MCP server: the only door Claude uses ----------------------------------
+mcp = FastMCP(
+    "Dues Recovery",
+    stateless_http=True,
+    json_response=True,
+    streamable_http_path=f"/mcp/{MCP_SECRET}",
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+def _paise(rupees: float) -> int:
+    return int(round(rupees * 100))
+
+
+@mcp.tool()
+def add_buyer(name: str, phone: str = "", email: str = "", credit_days: int = 30) -> dict:
+    """Add a buyer (customer who buys on credit), or return the existing one with the same name."""
+    with db.conn() as c:
+        bid = db.get_or_create_buyer(c, name, phone or None, email or None, credit_days)
+        b = c.execute("SELECT * FROM buyers WHERE id=?", (bid,)).fetchone()
+        return {"buyer_id": bid, "name": b["name"], "credit_days": b["credit_days"],
+                "statement_link": f"{BASE_URL}/s/{b['public_token']}"}
+
+
+@mcp.tool()
+def create_bill(
+    buyer_name: str,
+    total_rupees: float,
+    items: list[dict],
+    bill_date: str = "",
+    credit_days: Optional[int] = None,
+    bill_no: str = "",
+    buyer_email: str = "",
+    reminders: Optional[list[dict]] = None,
+) -> dict:
+    """Record a credit bill. Read it from the user's text or bill photo first.
+
+    items: [{"name": str, "qty": number, "rate": number}]
+    bill_date: YYYY-MM-DD (default today). credit_days: days until due (default = buyer's setting).
+    reminders: [{"days_after_due": int (may be negative for pre-due), "subject": str, "message": str}]
+      Write polite -> firm -> final messages yourself. The app only stores and sends them.
+    """
+    with db.conn() as c:
+        bid = db.get_or_create_buyer(c, buyer_name, None, buyer_email or None, credit_days or 30)
+        if buyer_email:
+            c.execute("UPDATE buyers SET email=? WHERE id=?", (buyer_email, bid))
+        buyer = c.execute("SELECT * FROM buyers WHERE id=?", (bid,)).fetchone()
+        days = credit_days if credit_days is not None else buyer["credit_days"]
+        bd = date.fromisoformat(bill_date) if bill_date else date.today()
+        due = bd + timedelta(days=days)
+        cur = c.execute(
+            "INSERT INTO bills(buyer_id,bill_no,items_json,total_paise,bill_date,due_date) VALUES(?,?,?,?,?,?)",
+            (bid, bill_no or None, json.dumps(items), _paise(total_rupees), bd.isoformat(), due.isoformat()),
+        )
+        bill_id = cur.lastrowid
+        for r in reminders or []:
+            send_on = (due + timedelta(days=int(r["days_after_due"]))).isoformat()
+            c.execute("INSERT INTO reminders(bill_id,send_on,subject,message) VALUES(?,?,?,?)",
+                      (bill_id, send_on, r["subject"], r["message"]))
+        return {"bill_id": bill_id, "buyer": buyer["name"], "due_date": due.isoformat(),
+                "reminders_scheduled": len(reminders or []),
+                "statement_link": f"{BASE_URL}/s/{buyer['public_token']}",
+                "dashboard": f"{BASE_URL}/bills/{bill_id}"}
+
+
+@mcp.tool()
+def list_dues(buyer_name: str = "", overdue_only: bool = False) -> dict:
+    """List unpaid bills with balances. Optionally filter by buyer or overdue only."""
+    q = ("SELECT b.*, y.name buyer_name FROM bills b JOIN buyers y ON y.id=b.buyer_id "
+         "WHERE b.status!='paid'")
+    args: list = []
+    if buyer_name:
+        q += " AND lower(y.name) LIKE ?"
+        args.append(f"%{buyer_name.lower()}%")
+    q += " ORDER BY b.due_date"
+    with db.conn() as c:
+        rows = [db.bill_view(c, r) for r in c.execute(q, args).fetchall()]
+    if overdue_only:
+        rows = [r for r in rows if r["overdue"]]
+    total = sum(r["balance_paise"] for r in rows)
+    return {"count": len(rows), "total_outstanding": db.rupees(total), "bills": rows}
+
+
+@mcp.tool()
+def record_payment(bill_id: int, amount_rupees: float, paid_on: str = "", note: str = "") -> dict:
+    """Record a full or part payment against a bill."""
+    with db.conn() as c:
+        if not c.execute("SELECT 1 FROM bills WHERE id=?", (bill_id,)).fetchone():
+            raise ValueError(f"No bill with id {bill_id}")
+        c.execute("INSERT INTO payments(bill_id,amount_paise,paid_on,note) VALUES(?,?,?,?)",
+                  (bill_id, _paise(amount_rupees), paid_on or date.today().isoformat(), note or None))
+        db.refresh_status(c, bill_id)
+        row = c.execute("SELECT b.*, y.name buyer_name FROM bills b JOIN buyers y ON y.id=b.buyer_id "
+                        "WHERE b.id=?", (bill_id,)).fetchone()
+        return db.bill_view(c, row)
+
+
+@mcp.tool()
+def get_buyer_statement(buyer_name: str) -> dict:
+    """All bills and payments for one buyer, with the total they owe and a shareable link."""
+    with db.conn() as c:
+        y = c.execute("SELECT * FROM buyers WHERE lower(name) LIKE ?", (f"%{buyer_name.lower()}%",)).fetchone()
+        if not y:
+            raise ValueError("Buyer not found")
+        rows = c.execute("SELECT b.*, ? buyer_name FROM bills b WHERE buyer_id=? ORDER BY due_date",
+                         (y["name"], y["id"])).fetchall()
+        bills = [db.bill_view(c, r) for r in rows]
+        owed = sum(b["balance_paise"] for b in bills)
+        return {"buyer": y["name"], "total_owed": db.rupees(owed), "bills": bills,
+                "statement_link": f"{BASE_URL}/s/{y['public_token']}"}
+
+
+# --- Demo seed: free hosting wipes the disk on restart, so re-create sample data when empty ---
+def seed_demo():
+    with db.conn() as c:
+        if c.execute("SELECT COUNT(*) n FROM buyers").fetchone()["n"]:
+            return
+    today = date.today()
+    rem = lambda who: [
+        {"days_after_due": -2, "subject": "Friendly reminder: payment due soon",
+         "message": f"Hello {who}, a gentle reminder that your payment is due in 2 days. Thank you!"},
+        {"days_after_due": 3, "subject": "Payment overdue",
+         "message": f"Hello {who}, your payment is now overdue. Please clear it at the earliest."}]
+    create_bill("Sharma Traders", 48500, [{"name": "Copper cable 10m", "qty": 20, "rate": 1500},
+                {"name": "MCB 32A", "qty": 10, "rate": 1850}], bill_date=(today - timedelta(days=45)).isoformat(),
+                credit_days=30, bill_no="INV-101", reminders=rem("Sharma Traders"))
+    create_bill("Mehta Hardware", 22000, [{"name": "Drill set", "qty": 4, "rate": 5500}],
+                bill_date=(today - timedelta(days=10)).isoformat(), credit_days=30, bill_no="INV-102",
+                reminders=rem("Mehta Hardware"))
+    record_payment(1, 10000, note="Part payment, UPI")
+
+
+if os.environ.get("SEED_DEMO", "1") == "1":
+    seed_demo()
+
+
+# --- Web app: dashboard (login) + bill page + public statement page ---------
+app = FastAPI(lifespan=lambda a: mcp.session_manager.run())
+signer = TimestampSigner(os.environ.get("SESSION_SECRET", MCP_SECRET + "-session"))
+e = html.escape  # everything that came from Claude or a buyer is escaped before rendering
+
+
+def _authed(request: Request) -> bool:
+    tok = request.cookies.get("auth", "")
+    try:
+        return signer.unsign(tok, max_age=60 * 60 * 24 * 7).decode() == ADMIN_USER
+    except BadSignature:
+        return False
+
+
+CSS = """<style>
+body{font-family:system-ui;max-width:820px;margin:2rem auto;padding:0 1rem;color:#222}
+table{width:100%;border-collapse:collapse;margin:.5rem 0 1rem}td,th{border:1px solid #ccc;padding:6px;text-align:left}
+input,textarea{padding:6px;margin:2px 0;box-sizing:border-box}textarea{width:100%;font-family:inherit}
+button{padding:6px 12px;cursor:pointer}.card{border:1px solid #ddd;border-radius:8px;padding:12px 16px;margin:1rem 0}
+.bad{color:#b00020;font-weight:600}.ok{color:#0a7d33;font-weight:600}.muted{color:#777;font-size:.9em}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}</style>"""
+
+
+def _page(title: str, body: str) -> HTMLResponse:
+    return HTMLResponse(f"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                        f"<title>{e(title)}</title>{CSS}<body>{body}</body>")
+
+
+def _status(b: dict) -> str:
+    if b["status"] == "paid":
+        return "<span class=ok>PAID</span>"
+    return "<span class=bad>OVERDUE</span>" if b["overdue"] else e(b["status"].replace("_", " "))
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard(request: Request):
+    if not _authed(request):
+        return _page("Login", "<h2>Login</h2><form method=post action=/login>"
+                              "<input name=u placeholder=user><br><input name=p type=password placeholder=password><br>"
+                              "<button>Login</button></form>")
+    d = list_dues()
+    rows = "".join(
+        f"<tr><td>{e(b['buyer'])}</td><td>{b['balance']}</td><td>{b['due_date']}</td>"
+        f"<td>{_status(b)}</td><td><a href=/bills/{b['bill_id']}>open</a></td></tr>" for b in d["bills"])
+    return _page("Dues", f"<h2>Outstanding: {d['total_outstanding']}</h2><table>"
+                         f"<tr><th>Buyer<th>Balance<th>Due<th>Status<th></tr>{rows}</table>")
+
+
+@app.post("/login")
+def login(u: str = Form(...), p: str = Form(...)):
+    if not (secrets.compare_digest(u, ADMIN_USER) and secrets.compare_digest(p, ADMIN_PASS)):
+        raise HTTPException(401, "Wrong login")
+    r = RedirectResponse("/", status_code=303)
+    r.set_cookie("auth", signer.sign(u).decode(), httponly=True, samesite="lax")
+    return r
+
+
+def _parse_items(text: str) -> list[dict]:
+    """One item per line: name | qty | rate"""
+    items = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        try:
+            items.append({"name": parts[0], "qty": float(parts[1]) if len(parts) > 1 else 1,
+                          "rate": float(parts[2]) if len(parts) > 2 else 0})
+        except ValueError:
+            raise HTTPException(400, f"Bad item line: {line}. Use: name | qty | rate")
+    return items
+
+
+def _bill_or_404(c, bill_id):
+    r = c.execute("SELECT b.*, y.name buyer_name, y.public_token FROM bills b JOIN buyers y ON y.id=b.buyer_id "
+                  "WHERE b.id=?", (bill_id,)).fetchone()
+    if not r:
+        raise HTTPException(404)
+    return r
+
+
+@app.get("/bills/{bill_id}", response_class=HTMLResponse)
+def bill_page(bill_id: int, request: Request):
+    if not _authed(request):
+        return RedirectResponse("/")
+    with db.conn() as c:
+        r = _bill_or_404(c, bill_id)
+        v = db.bill_view(c, r)
+        pays = c.execute("SELECT * FROM payments WHERE bill_id=? ORDER BY paid_on", (bill_id,)).fetchall()
+        rems = c.execute("SELECT * FROM reminders WHERE bill_id=? ORDER BY send_on", (bill_id,)).fetchall()
+    items = json.loads(r["items_json"])
+    items_text = "\n".join(f"{i['name']} | {i['qty']:g} | {i['rate']:g}" for i in items)
+    pay_rows = "".join(f"<tr><td>{p['paid_on']}<td>{db.rupees(p['amount_paise'])}<td>{e(p['note'] or '')}"
+                       f"<td><form method=post action=/bills/{bill_id}/payments/{p['id']}/delete style=margin:0>"
+                       f"<button>remove</button></form></tr>" for p in pays) or "<tr><td colspan=4 class=muted>No payments yet</tr>"
+    rem_html = ""
+    for m in rems:
+        state = f"sent {e(m['sent_at'])}" if m["sent_at"] else "pending"
+        rem_html += (f"<form method=post action=/bills/{bill_id}/reminders/{m['id']} class=card>"
+                     f"<div class=muted>Send on {m['send_on']} &middot; {state}</div>"
+                     f"<input name=subject value=\"{e(m['subject'], quote=True)}\" style=width:100%>"
+                     f"<textarea name=message rows=4>{e(m['message'])}</textarea>"
+                     f"<button>Save</button> <button formaction=/bills/{bill_id}/reminders/{m['id']}/delete>Delete</button></form>")
+    body = f"""<a href=/>&larr; back</a>
+<h2>{e(v['buyer'])} &mdash; bill {e(v['bill_no'] or str(bill_id))} {_status(v)}</h2>
+<p>Total <b>{v['total']}</b> &middot; Paid <b>{v['paid']}</b> &middot; Balance <b>{v['balance']}</b><br>
+<span class=muted>Buyer's public page: <a href=/s/{r['public_token']} target=_blank>/s/{r['public_token']}</a></span></p>
+
+<div class=card><h3>Edit bill</h3>
+<form method=post action=/bills/{bill_id}/edit>
+ <div class=row>
+  <label>Bill no<br><input name=bill_no value="{e(r['bill_no'] or '', quote=True)}"></label>
+  <label>Bill date<br><input type=date name=bill_date value={r['bill_date']}></label>
+  <label>Due date<br><input type=date name=due_date value={r['due_date']}></label>
+  <label>Total (&#8377;)<br><input name=total value={r['total_paise'] / 100:.2f}></label>
+ </div>
+ <label>Items (one per line: <code>name | qty | rate</code>)</label>
+ <textarea name=items rows=5>{e(items_text)}</textarea>
+ <label><input type=checkbox name=recalc> Set total from items (qty &times; rate)</label><br>
+ <label>Notes<br><textarea name=notes rows=2>{e(r['notes'] or '')}</textarea></label>
+ <button>Save changes</button>
+</form></div>
+
+<div class=card><h3>Payments</h3>
+<table><tr><th>Date<th>Amount<th>Note<th></tr>{pay_rows}</table>
+<form method=post action=/bills/{bill_id}/pay class=row>
+ <input name=amount placeholder="Amount (&#8377;)" required>
+ <input type=date name=paid_on value={date.today().isoformat()}>
+ <input name=note placeholder="Note (UPI ref, cash...)">
+ <button>Record payment</button>
+</form></div>
+
+<h3>Reminders</h3>{rem_html or '<p class=muted>No reminders scheduled.</p>'}"""
+    return _page(f"Bill {bill_id}", body)
+
+
+def _back(bill_id):
+    return RedirectResponse(f"/bills/{bill_id}", status_code=303)
+
+
+def _need_auth(request):
+    if not _authed(request):
+        raise HTTPException(401, "Login required")
+
+
+@app.post("/bills/{bill_id}/edit")
+def edit_bill(bill_id: int, request: Request, bill_no: str = Form(""), bill_date: str = Form(...),
+              due_date: str = Form(...), total: float = Form(...), items: str = Form(""),
+              notes: str = Form(""), recalc: Optional[str] = Form(None)):
+    _need_auth(request)
+    parsed = _parse_items(items)
+    try:
+        date.fromisoformat(bill_date); date.fromisoformat(due_date)
+    except ValueError:
+        raise HTTPException(400, "Bad date")
+    if recalc and parsed:
+        total = sum(i["qty"] * i["rate"] for i in parsed)
+    with db.conn() as c:
+        _bill_or_404(c, bill_id)
+        c.execute("UPDATE bills SET bill_no=?, bill_date=?, due_date=?, total_paise=?, items_json=?, notes=? WHERE id=?",
+                  (bill_no or None, bill_date, due_date, _paise(total), json.dumps(parsed), notes or None, bill_id))
+        db.refresh_status(c, bill_id)
+    return _back(bill_id)
+
+
+@app.post("/bills/{bill_id}/pay")
+def pay(bill_id: int, request: Request, amount: float = Form(...), paid_on: str = Form(""), note: str = Form("")):
+    _need_auth(request)
+    if amount <= 0:
+        raise HTTPException(400, "Amount must be positive")
+    record_payment(bill_id, amount, paid_on, note)
+    return _back(bill_id)
+
+
+@app.post("/bills/{bill_id}/payments/{pid}/delete")
+def delete_payment(bill_id: int, pid: int, request: Request):
+    _need_auth(request)
+    with db.conn() as c:
+        c.execute("DELETE FROM payments WHERE id=? AND bill_id=?", (pid, bill_id))
+        db.refresh_status(c, bill_id)
+    return _back(bill_id)
+
+
+@app.post("/bills/{bill_id}/reminders/{rid}")
+def edit_reminder(bill_id: int, rid: int, request: Request, subject: str = Form(...), message: str = Form(...)):
+    _need_auth(request)
+    with db.conn() as c:
+        c.execute("UPDATE reminders SET subject=?, message=? WHERE id=? AND bill_id=?", (subject, message, rid, bill_id))
+    return _back(bill_id)
+
+
+@app.post("/bills/{bill_id}/reminders/{rid}/delete")
+def delete_reminder(bill_id: int, rid: int, request: Request):
+    _need_auth(request)
+    with db.conn() as c:
+        c.execute("DELETE FROM reminders WHERE id=? AND bill_id=?", (rid, bill_id))
+    return _back(bill_id)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/run-reminders")
+def run_reminders_endpoint(key: str = ""):
+    """Called daily by a free external scheduler (cron-job.org). Disabled unless CRON_KEY is set."""
+    expected = os.environ.get("CRON_KEY", "")
+    if not expected or not secrets.compare_digest(key, expected):
+        raise HTTPException(403)
+    import reminders
+    reminders.run()
+    return {"ok": True}
+
+
+@app.get("/s/{token}", response_class=HTMLResponse)
+def public_statement(token: str):
+    with db.conn() as c:
+        y = c.execute("SELECT * FROM buyers WHERE public_token=?", (token,)).fetchone()
+        if not y:
+            raise HTTPException(404)
+        rows = c.execute("SELECT b.*, ? buyer_name FROM bills b WHERE buyer_id=? ORDER BY due_date",
+                         (y["name"], y["id"])).fetchall()
+        bills = [db.bill_view(c, r) for r in rows]
+    owed = sum(b["balance_paise"] for b in bills)
+    trs = "".join(f"<tr><td>{e(str(b['bill_no'] or b['bill_id']))}<td>{b['bill_date']}<td>{b['total']}"
+                  f"<td>{b['balance']}<td>{b['due_date']}<td>{_status(b)}</tr>"
+                  for b in bills)
+    return _page("Statement", f"<h2>Statement for {e(y['name'])}</h2><h3>Total due: {db.rupees(owed)}</h3>"
+                              f"<table><tr><th>Bill<th>Date<th>Total<th>Balance<th>Due<th>Status</tr>{trs}</table>")
+
+
+app.mount("/", mcp.streamable_http_app())  # exposes /mcp/<MCP_SECRET>
