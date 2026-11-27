@@ -1,11 +1,14 @@
 """Database layer. Uses Postgres when DATABASE_URL is set (persistent, e.g. Neon),
 otherwise a local SQLite file (handy for development). Same SQL works on both."""
-import json, os, secrets, sqlite3
+import json, os, re, secrets, sqlite3
 from datetime import date
 
 DB_PATH = os.environ.get("DB_PATH", "dues.db")
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
-USE_PG = DATABASE_URL.startswith("postgres")
+_raw_url = os.environ.get("DATABASE_URL", "")
+# Neon's copy button can give "psql 'postgresql://...'" -- pull the URL out of whatever was pasted
+_m = re.search(r"postgres(?:ql)?://[^\s'\"]+", _raw_url)
+DATABASE_URL = _m.group(0) if _m else _raw_url.strip()
+USE_PG = bool(_m)
 
 if USE_PG:
     import psycopg
