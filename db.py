@@ -1,19 +1,77 @@
+"""Database layer. Uses Postgres when DATABASE_URL is set (persistent, e.g. Neon),
+otherwise a local SQLite file (handy for development). Same SQL works on both."""
 import json, os, secrets, sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date
 
 DB_PATH = os.environ.get("DB_PATH", "dues.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+USE_PG = DATABASE_URL.startswith("postgres")
+
+if USE_PG:
+    import psycopg
+    from psycopg.rows import dict_row
+
+
+class _Result:
+    def __init__(self, cur, lastrowid=None):
+        self._cur, self.lastrowid = cur, lastrowid
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+class _Conn:
+    """Tiny wrapper so the rest of the app doesn't care which database is underneath."""
+
+    def __init__(self):
+        if USE_PG:
+            self.raw = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+        else:
+            self.raw = sqlite3.connect(DB_PATH)
+            self.raw.row_factory = sqlite3.Row
+            self.raw.execute("PRAGMA foreign_keys = ON")
+
+    def execute(self, sql, args=()):
+        if not USE_PG:
+            cur = self.raw.execute(sql, args)
+            return _Result(cur, cur.lastrowid)
+        sql = sql.replace("?", "%s")
+        is_insert = sql.lstrip().upper().startswith("INSERT")
+        if is_insert:
+            sql += " RETURNING id"
+        cur = self.raw.execute(sql, tuple(args))
+        return _Result(cur, cur.fetchone()["id"] if is_insert else None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, et, ev, tb):
+        try:
+            self.raw.rollback() if et else self.raw.commit()
+        finally:
+            self.raw.close()
 
 
 def conn():
-    c = sqlite3.connect(DB_PATH)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys = ON")
-    return c
+    return _Conn()
 
 
 def init():
-    with conn() as c, open(os.path.join(os.path.dirname(__file__), "schema.sql")) as f:
-        c.executescript(f.read())
+    name = "schema_pg.sql" if USE_PG else "schema.sql"
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name)) as f:
+        script = f.read()
+    c = _Conn()
+    try:
+        if USE_PG:
+            c.raw.execute(script)
+        else:
+            c.raw.executescript(script)
+        c.raw.commit()
+    finally:
+        c.raw.close()
 
 
 def rupees(paise: int) -> str:
@@ -21,8 +79,9 @@ def rupees(paise: int) -> str:
 
 
 def paid_so_far(c, bill_id: int) -> int:
-    r = c.execute("SELECT COALESCE(SUM(amount_paise),0) s FROM payments WHERE bill_id=?", (bill_id,)).fetchone()
-    return r["s"]
+    r = c.execute("SELECT CAST(COALESCE(SUM(amount_paise),0) AS BIGINT) s FROM payments WHERE bill_id=?",
+                  (bill_id,)).fetchone()
+    return int(r["s"])
 
 
 def refresh_status(c, bill_id: int):

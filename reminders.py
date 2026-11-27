@@ -1,7 +1,7 @@
 """Run daily by a cron job (Render Cron / Railway cron): python reminders.py
 Sends stored reminder emails that are due. No AI here."""
 import os, smtplib
-from datetime import date
+from datetime import date, datetime
 from email.message import EmailMessage
 import db
 
@@ -32,7 +32,7 @@ def run():
             if r["status"] == "paid" or not r["email"]:
                 c.execute("UPDATE reminders SET sent_at='skipped' WHERE id=?", (r["id"],)); continue
             send(r["email"], r["subject"], r["message"])
-            c.execute("UPDATE reminders SET sent_at=datetime('now') WHERE id=?", (r["id"],))
+            c.execute("UPDATE reminders SET sent_at=? WHERE id=?", (datetime.utcnow().isoformat(timespec='seconds'), r["id"]))
 
 
 if __name__ == "__main__":

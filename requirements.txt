@@ -4,3 +4,4 @@ mcp>=1.9,<2
 jinja2
 python-multipart
 itsdangerous
+psycopg[binary]>=3.2.10

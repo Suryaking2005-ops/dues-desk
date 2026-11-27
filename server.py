@@ -124,7 +124,7 @@ def get_buyer_statement(buyer_name: str) -> dict:
         y = c.execute("SELECT * FROM buyers WHERE lower(name) LIKE ?", (f"%{buyer_name.lower()}%",)).fetchone()
         if not y:
             raise ValueError("Buyer not found")
-        rows = c.execute("SELECT b.*, ? buyer_name FROM bills b WHERE buyer_id=? ORDER BY due_date",
+        rows = c.execute("SELECT b.*, CAST(? AS TEXT) buyer_name FROM bills b WHERE buyer_id=? ORDER BY due_date",
                          (y["name"], y["id"])).fetchall()
         bills = [db.bill_view(c, r) for r in rows]
         owed = sum(b["balance_paise"] for b in bills)
@@ -321,8 +321,10 @@ def edit_bill(bill_id: int, request: Request, bill_no: str = Form(""), bill_date
         c.execute("UPDATE bills SET bill_no=?, bill_date=?, due_date=?, total_paise=?, items_json=?, notes=? WHERE id=?",
                   (bill_no or None, bill_date, due_date, _paise(total), json.dumps(parsed), notes or None, bill_id))
         if delta:  # keep pending reminders in step with the new due date
-            c.execute("UPDATE reminders SET send_on=date(send_on, ?) WHERE bill_id=? AND sent_at IS NULL",
-                      (f"{delta:+d} days", bill_id))
+            for m in c.execute("SELECT id, send_on FROM reminders WHERE bill_id=? AND sent_at IS NULL",
+                               (bill_id,)).fetchall():
+                shifted = (date.fromisoformat(m["send_on"]) + timedelta(days=delta)).isoformat()
+                c.execute("UPDATE reminders SET send_on=? WHERE id=?", (shifted, m["id"]))
         db.refresh_status(c, bill_id)
     return _back(bill_id)
 
@@ -361,7 +363,7 @@ def delete_reminder(bill_id: int, rid: int, request: Request):
     return _back(bill_id)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])  # uptime monitors often probe with HEAD
 def health():
     return {"ok": True}
 
@@ -383,7 +385,7 @@ def public_statement(token: str):
         y = c.execute("SELECT * FROM buyers WHERE public_token=?", (token,)).fetchone()
         if not y:
             raise HTTPException(404)
-        rows = c.execute("SELECT b.*, ? buyer_name FROM bills b WHERE buyer_id=? ORDER BY due_date",
+        rows = c.execute("SELECT b.*, CAST(? AS TEXT) buyer_name FROM bills b WHERE buyer_id=? ORDER BY due_date",
                          (y["name"], y["id"])).fetchall()
         bills = [db.bill_view(c, r) for r in rows]
     owed = sum(b["balance_paise"] for b in bills)
