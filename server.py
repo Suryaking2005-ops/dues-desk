@@ -258,6 +258,9 @@ def bill_page(bill_id: int, request: Request):
                      f"<input name=subject value=\"{e(m['subject'], quote=True)}\" style=width:100%>"
                      f"<textarea name=message rows=4>{e(m['message'])}</textarea>"
                      f"<button>Save</button> <button formaction=/bills/{bill_id}/reminders/{m['id']}/delete>Delete</button></form>")
+    note = "" if os.environ.get("SMTP_HOST") else (
+        "<p class=muted>Preview only: email sending is switched off in this demo. "
+        "Reminders are written by Claude, stored here, and can be edited.</p>")
     body = f"""<a href=/>&larr; back</a>
 <h2>{e(v['buyer'])} &mdash; bill {e(v['bill_no'] or str(bill_id))} {_status(v)}</h2>
 <p>Total <b>{v['total']}</b> &middot; Paid <b>{v['paid']}</b> &middot; Balance <b>{v['balance']}</b><br>
@@ -287,7 +290,7 @@ def bill_page(bill_id: int, request: Request):
  <button>Record payment</button>
 </form></div>
 
-<h3>Reminders</h3>{rem_html or '<p class=muted>No reminders scheduled.</p>'}"""
+<h3>Reminders</h3>{note}{rem_html or '<p class=muted>No reminders scheduled.</p>'}"""
     return _page(f"Bill {bill_id}", body)
 
 
@@ -313,9 +316,13 @@ def edit_bill(bill_id: int, request: Request, bill_no: str = Form(""), bill_date
     if recalc and parsed:
         total = sum(i["qty"] * i["rate"] for i in parsed)
     with db.conn() as c:
-        _bill_or_404(c, bill_id)
+        prev = _bill_or_404(c, bill_id)
+        delta = (date.fromisoformat(due_date) - date.fromisoformat(prev["due_date"])).days
         c.execute("UPDATE bills SET bill_no=?, bill_date=?, due_date=?, total_paise=?, items_json=?, notes=? WHERE id=?",
                   (bill_no or None, bill_date, due_date, _paise(total), json.dumps(parsed), notes or None, bill_id))
+        if delta:  # keep pending reminders in step with the new due date
+            c.execute("UPDATE reminders SET send_on=date(send_on, ?) WHERE bill_id=? AND sent_at IS NULL",
+                      (f"{delta:+d} days", bill_id))
         db.refresh_status(c, bill_id)
     return _back(bill_id)
 
@@ -367,7 +374,7 @@ def run_reminders_endpoint(key: str = ""):
         raise HTTPException(403)
     import reminders
     reminders.run()
-    return {"ok": True}
+    return {"ok": True, "sending": bool(reminders.SMTP_HOST)}
 
 
 @app.get("/s/{token}", response_class=HTMLResponse)

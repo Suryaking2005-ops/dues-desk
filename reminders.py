@@ -20,6 +20,9 @@ def send(to, subject, body):
 
 
 def run():
+    if not SMTP_HOST:  # demo mode: never send, never mark anything as sent
+        print("[email sending disabled: SMTP_HOST not set]")
+        return
     with db.conn() as c:
         due = c.execute(
             "SELECT r.*, y.email, b.status FROM reminders r JOIN bills b ON b.id=r.bill_id "
