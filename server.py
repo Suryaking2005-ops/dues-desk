@@ -171,37 +171,76 @@ def _authed(request: Request) -> bool:
 
 
 CSS = """<style>
-body{font-family:system-ui;max-width:820px;margin:2rem auto;padding:0 1rem;color:#222}
-table{width:100%;border-collapse:collapse;margin:.5rem 0 1rem}td,th{border:1px solid #ccc;padding:6px;text-align:left}
-input,textarea{padding:6px;margin:2px 0;box-sizing:border-box}textarea{width:100%;font-family:inherit}
-button{padding:6px 12px;cursor:pointer}.card{border:1px solid #ddd;border-radius:8px;padding:12px 16px;margin:1rem 0}
-.bad{color:#b00020;font-weight:600}.ok{color:#0a7d33;font-weight:600}.muted{color:#777;font-size:.9em}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}</style>"""
+:root{--bg:#f5f6fa;--card:#fff;--ink:#1c2230;--muted:#6b7280;--line:#e5e7eb;--brand:#4338ca;
+--ok:#047857;--okbg:#d1fae5;--bad:#b91c1c;--badbg:#fee2e2;--warn:#b45309;--warnbg:#fef3c7;--info:#374151;--infobg:#e5e7eb}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.top{background:var(--brand);color:#fff;padding:.9rem 1rem}
+.top .in{max-width:860px;margin:0 auto;display:flex;align-items:baseline;justify-content:space-between;gap:1rem}
+.top a,.top b{color:#fff;text-decoration:none;font-weight:700;font-size:1.2rem}.top span{opacity:.85;font-size:.85rem}
+main{max-width:860px;margin:0 auto;padding:1.25rem 1rem 3rem}
+h2{margin:.2rem 0 .8rem;font-size:1.4rem}h3{margin:0 0 .7rem;font-size:1.05rem}a{color:var(--brand)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem 1.1rem;margin:1rem 0;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem;margin:.5rem 0 1rem}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.8rem 1rem}
+.stat b{display:block;font-size:1.5rem}.stat span{color:var(--muted);font-size:.85rem}
+.tablewrap{overflow-x:auto}table{width:100%;border-collapse:collapse}
+th{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;padding:.55rem .6rem;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:.65rem .6rem;border-bottom:1px solid var(--line);vertical-align:middle}tr:last-child td{border-bottom:0}
+input,textarea{font:inherit;padding:.5rem .6rem;border:1px solid #cfd4dc;border-radius:8px;background:#fff;max-width:100%}
+input:focus,textarea:focus{outline:2px solid #c7d2fe;border-color:var(--brand)}
+textarea{width:100%}label{font-size:.85rem;color:var(--muted);display:block;margin-top:.4rem}
+button{font:inherit;font-weight:600;padding:.5rem 1rem;border-radius:8px;border:1px solid var(--brand);background:var(--brand);color:#fff;cursor:pointer;margin-top:.5rem}
+button:hover{filter:brightness(1.1)}button.danger{background:#fff;color:var(--bad);border-color:#f3b4b4}
+.row{display:flex;gap:.6rem;flex-wrap:wrap;align-items:flex-end}.row button{margin-top:0}
+.badge{display:inline-block;padding:.12rem .6rem;border-radius:999px;font-size:.78rem;font-weight:700;white-space:nowrap;vertical-align:middle}
+.b-paid{background:var(--okbg);color:var(--ok)}.b-over{background:var(--badbg);color:var(--bad)}
+.b-open{background:var(--infobg);color:var(--info)}.b-part{background:var(--warnbg);color:var(--warn)}
+.muted{color:var(--muted);font-size:.9rem}.big{font-size:2rem;font-weight:800;margin:.1rem 0 .6rem}
+.login{max-width:360px;margin:10vh auto 0}.login input{width:100%;margin-bottom:.7rem}.login button{width:100%}
+td button{margin:0;padding:.3rem .6rem;font-size:.8rem}
+@media(max-width:560px){.row>*{flex:1 1 100%}.row input{width:100%}.stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem}.stat{padding:.6rem .6rem}.stat b{font-size:.9rem}.stat span{font-size:.75rem}td,th{padding:.5rem .4rem}}
+</style>"""
 
 
-def _page(title: str, body: str) -> HTMLResponse:
+def _page(title: str, body: str, public: bool = False) -> HTMLResponse:
+    brand = "<b>Dues Desk</b>" if public else "<a href=/>Dues Desk</a>"
+    tag = "Account statement" if public else "Get paid on time"
     return HTMLResponse(f"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-                        f"<title>{e(title)}</title>{CSS}<body>{body}</body>")
+                        f"<title>{e(title)} &middot; Dues Desk</title>{CSS}<body>"
+                        f"<div class=top><div class=in>{brand}<span>{tag}</span></div></div>"
+                        f"<main>{body}</main></body>")
 
 
 def _status(b: dict) -> str:
     if b["status"] == "paid":
-        return "<span class=ok>PAID</span>"
-    return "<span class=bad>OVERDUE</span>" if b["overdue"] else e(b["status"].replace("_", " "))
+        return "<span class='badge b-paid'>Paid</span>"
+    if b["overdue"]:
+        return "<span class='badge b-over'>Overdue</span>"
+    if b["status"] == "part_paid":
+        return "<span class='badge b-part'>Part paid</span>"
+    return "<span class='badge b-open'>Open</span>"
 
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request):
     if not _authed(request):
-        return _page("Login", "<h2>Login</h2><form method=post action=/login>"
-                              "<input name=u placeholder=user><br><input name=p type=password placeholder=password><br>"
-                              "<button>Login</button></form>")
+        return _page("Login", "<div class='card login'><h2>Log in</h2><form method=post action=/login>"
+                              "<input name=u placeholder=Username autocomplete=username>"
+                              "<input name=p type=password placeholder=Password autocomplete=current-password>"
+                              "<button>Log in</button></form></div>")
     d = list_dues()
     rows = "".join(
         f"<tr><td>{e(b['buyer'])}</td><td>{b['balance']}</td><td>{b['due_date']}</td>"
         f"<td>{_status(b)}</td><td><a href=/bills/{b['bill_id']}>open</a></td></tr>" for b in d["bills"])
-    return _page("Dues", f"<h2>Outstanding: {d['total_outstanding']}</h2><table>"
-                         f"<tr><th>Buyer<th>Balance<th>Due<th>Status<th></tr>{rows}</table>")
+    over = sum(1 for b in d["bills"] if b["overdue"])
+    empty = "" if rows else "<tr><td colspan=5 class=muted>No unpaid bills.</tr>"
+    return _page("Dues", f"<h2>Dues overview</h2><div class=stats>"
+                         f"<div class=stat><span>Outstanding</span><b>{d['total_outstanding']}</b></div>"
+                         f"<div class=stat><span>Overdue bills</span><b>{over}</b></div>"
+                         f"<div class=stat><span>Unpaid bills</span><b>{d['count']}</b></div></div>"
+                         f"<div class='card tablewrap'><table><tr><th>Buyer<th>Balance<th>Due<th>Status<th></tr>"
+                         f"{rows}{empty}</table></div>")
 
 
 @app.post("/login")
@@ -249,7 +288,7 @@ def bill_page(bill_id: int, request: Request):
     items_text = "\n".join(f"{i['name']} | {i['qty']:g} | {i['rate']:g}" for i in items)
     pay_rows = "".join(f"<tr><td>{p['paid_on']}<td>{db.rupees(p['amount_paise'])}<td>{e(p['note'] or '')}"
                        f"<td><form method=post action=/bills/{bill_id}/payments/{p['id']}/delete style=margin:0>"
-                       f"<button>remove</button></form></tr>" for p in pays) or "<tr><td colspan=4 class=muted>No payments yet</tr>"
+                       f"<button class=danger>remove</button></form></tr>" for p in pays) or "<tr><td colspan=4 class=muted>No payments yet</tr>"
     rem_html = ""
     for m in rems:
         state = f"sent {e(m['sent_at'])}" if m["sent_at"] else "pending"
@@ -257,13 +296,14 @@ def bill_page(bill_id: int, request: Request):
                      f"<div class=muted>Send on {m['send_on']} &middot; {state}</div>"
                      f"<input name=subject value=\"{e(m['subject'], quote=True)}\" style=width:100%>"
                      f"<textarea name=message rows=4>{e(m['message'])}</textarea>"
-                     f"<button>Save</button> <button formaction=/bills/{bill_id}/reminders/{m['id']}/delete>Delete</button></form>")
+                     f"<button>Save</button> <button class=danger formaction=/bills/{bill_id}/reminders/{m['id']}/delete>Delete</button></form>")
     note = "" if os.environ.get("SMTP_HOST") else (
         "<p class=muted>Preview only: email sending is switched off in this demo. "
         "Reminders are written by Claude, stored here, and can be edited.</p>")
     body = f"""<a href=/>&larr; back</a>
 <h2>{e(v['buyer'])} &mdash; bill {e(v['bill_no'] or str(bill_id))} {_status(v)}</h2>
-<p>Total <b>{v['total']}</b> &middot; Paid <b>{v['paid']}</b> &middot; Balance <b>{v['balance']}</b><br>
+<div class=stats><div class=stat><span>Total</span><b>{v['total']}</b></div><div class=stat><span>Paid</span><b>{v['paid']}</b></div><div class=stat><span>Balance</span><b>{v['balance']}</b></div></div>
+<p>
 <span class=muted>Buyer's public page: <a href=/s/{r['public_token']} target=_blank>/s/{r['public_token']}</a></span></p>
 
 <div class=card><h3>Edit bill</h3>
@@ -282,7 +322,7 @@ def bill_page(bill_id: int, request: Request):
 </form></div>
 
 <div class=card><h3>Payments</h3>
-<table><tr><th>Date<th>Amount<th>Note<th></tr>{pay_rows}</table>
+<div class=tablewrap><table><tr><th>Date<th>Amount<th>Note<th></tr>{pay_rows}</table></div>
 <form method=post action=/bills/{bill_id}/pay class=row>
  <input name=amount placeholder="Amount (&#8377;)" required>
  <input type=date name=paid_on value={date.today().isoformat()}>
@@ -392,8 +432,10 @@ def public_statement(token: str):
     trs = "".join(f"<tr><td>{e(str(b['bill_no'] or b['bill_id']))}<td>{b['bill_date']}<td>{b['total']}"
                   f"<td>{b['balance']}<td>{b['due_date']}<td>{_status(b)}</tr>"
                   for b in bills)
-    return _page("Statement", f"<h2>Statement for {e(y['name'])}</h2><h3>Total due: {db.rupees(owed)}</h3>"
-                              f"<table><tr><th>Bill<th>Date<th>Total<th>Balance<th>Due<th>Status</tr>{trs}</table>")
+    return _page("Statement", f"<h2>Statement for {e(y['name'])}</h2>"
+                              f"<div class=card><span class=muted>Total due</span><div class=big>{db.rupees(owed)}</div>"
+                              f"<div class=tablewrap><table><tr><th>Bill<th>Date<th>Total<th>Balance<th>Due<th>Status</tr>{trs}</table></div></div>"
+                              f"<p class=muted>Shared with you by your supplier using Dues Desk.</p>", public=True)
 
 
 app.mount("/", mcp.streamable_http_app())  # exposes /mcp/<MCP_SECRET>
